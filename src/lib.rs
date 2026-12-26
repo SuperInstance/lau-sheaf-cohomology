@@ -1,7 +1,40 @@
 #![deny(unsafe_code)]
 #![allow(clippy::needless_range_loop)]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashMap;
+
+/// Largest total stalk dimension of one cochain space that is computed with.
+pub const MAX_COCHAIN_DIM: usize = 2000;
+
+/// Why a complex or a sheaf was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SheafError {
+    /// The cells do not form a simplicial complex.
+    BadComplex(String),
+    /// A restriction map is missing, has the wrong shape or is not finite.
+    BadMap(String),
+    /// Two paths of restriction maps disagree.
+    NotASheaf,
+    /// A cochain space is larger than `MAX_COCHAIN_DIM`.
+    TooLarge,
+}
+
+impl fmt::Display for SheafError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadComplex(s) => write!(f, "not a simplicial complex: {s}"),
+            Self::BadMap(s) => write!(f, "bad restriction map: {s}"),
+            Self::NotASheaf => write!(f, "restriction maps do not compose consistently"),
+            Self::TooLarge => write!(f, "cochain space larger than {MAX_COCHAIN_DIM}"),
+        }
+    }
+}
+
+impl std::error::Error for SheafError {}
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 /// Helper: serialize HashMap<(usize,usize), T> as Vec<([usize,usize], T)> for JSON.
 fn serialize_pair_map<T: Serialize, S: Serializer>(
@@ -41,8 +74,31 @@ impl Cell {
     }
 }
 
+#[derive(Deserialize)]
+struct RawSparse {
+    rows: usize,
+    cols: usize,
+    #[serde(deserialize_with = "deserialize_pair_map")]
+    entries: HashMap<(usize, usize), f64>,
+}
+
+impl TryFrom<RawSparse> for SparseMatrix {
+    type Error = String;
+    fn try_from(r: RawSparse) -> Result<Self, String> {
+        if r.entries.keys().any(|&(i, j)| i >= r.rows || j >= r.cols) {
+            return Err("matrix entry outside its shape".into());
+        }
+        Ok(Self {
+            rows: r.rows,
+            cols: r.cols,
+            entries: r.entries,
+        })
+    }
+}
+
 /// Sparse matrix stored as HashMap<(row, col), value>.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "RawSparse")]
 pub struct SparseMatrix {
     pub rows: usize,
     pub cols: usize,
@@ -79,7 +135,7 @@ impl SparseMatrix {
     }
 
     pub fn set(&mut self, i: usize, j: usize, v: f64) {
-        if v.abs() > 1e-15 {
+        if v != 0.0 {
             self.entries.insert((i, j), v);
         } else {
             self.entries.remove(&(i, j));
@@ -135,131 +191,18 @@ impl SparseMatrix {
         result
     }
 
-    /// Compute rank via Gaussian elimination (on dense copy).
+    /// Numerical rank: pivots below 1e-10 of the largest entry count as zero.
     pub fn rank(&self) -> usize {
-        let dense = self.to_dense_rows();
-        let (r, _) = Self::row_echelon(&dense, self.cols);
-        r
+        self.to_dense().rank()
     }
 
     pub fn nullity(&self) -> usize {
         self.cols.saturating_sub(self.rank())
     }
 
-    /// Basis for the null space.
+    /// Compute a basis for the kernel.
     pub fn kernel_basis(&self) -> Vec<Vec<f64>> {
-        let dense = self.to_dense_rows();
-        let (rank, pivots) = Self::row_echelon_with_pivots(&dense, self.cols);
-        let n = self.cols;
-        if rank == n {
-            return Vec::new();
-        }
-        // Free variables are columns not in pivots
-        let pivot_set: std::collections::HashSet<usize> =
-            pivots.iter().take(rank).copied().collect();
-        let free_vars: Vec<usize> = (0..n).filter(|j| !pivot_set.contains(j)).collect();
-
-        // Get the reduced row echelon form
-        let rref = Self::rref(&dense, self.cols);
-
-        let mut basis = Vec::new();
-        for &fv in &free_vars {
-            let mut v = vec![0.0; n];
-            v[fv] = 1.0;
-            // For each pivot column, solve
-            for (row_idx, &pivot_col) in pivots.iter().take(rank).enumerate() {
-                if let Some(val) = rref[row_idx].get(fv) {
-                    v[pivot_col] = -val;
-                }
-            }
-            basis.push(v);
-        }
-        basis
-    }
-
-    fn to_dense_rows(&self) -> Vec<Vec<f64>> {
-        let mut rows = vec![vec![0.0; self.cols]; self.rows];
-        for (&(i, j), &val) in &self.entries {
-            rows[i][j] = val;
-        }
-        rows
-    }
-
-    /// Row echelon form, returns (rank, rows).
-    fn row_echelon(rows: &[Vec<f64>], ncols: usize) -> (usize, Vec<Vec<f64>>) {
-        let mut m: Vec<Vec<f64>> = rows.to_vec();
-        let nrows = m.len();
-        if nrows == 0 {
-            return (0, m);
-        }
-        let mut rank = 0;
-        for col in 0..ncols {
-            // Find pivot
-            let pivot_row = (rank..nrows).find(|&r| m[r][col].abs() > 1e-12);
-            let pivot_row = match pivot_row {
-                Some(r) => r,
-                None => continue,
-            };
-            m.swap(rank, pivot_row);
-            let scale = m[rank][col];
-            if scale.abs() < 1e-15 {
-                continue;
-            }
-            for j in 0..ncols {
-                m[rank][j] /= scale;
-            }
-            for r in 0..nrows {
-                if r != rank && m[r][col].abs() > 1e-12 {
-                    let factor = m[r][col];
-                    for j in 0..ncols {
-                        m[r][j] -= factor * m[rank][j];
-                    }
-                }
-            }
-            rank += 1;
-        }
-        (rank, m)
-    }
-
-    fn row_echelon_with_pivots(rows: &[Vec<f64>], ncols: usize) -> (usize, Vec<usize>) {
-        let mut m: Vec<Vec<f64>> = rows.to_vec();
-        let nrows = m.len();
-        if nrows == 0 {
-            return (0, Vec::new());
-        }
-        let mut rank = 0;
-        let mut pivots = Vec::new();
-        for col in 0..ncols {
-            let pivot_row = (rank..nrows).find(|&r| m[r][col].abs() > 1e-12);
-            let pivot_row = match pivot_row {
-                Some(r) => r,
-                None => continue,
-            };
-            m.swap(rank, pivot_row);
-            let scale = m[rank][col];
-            if scale.abs() < 1e-15 {
-                continue;
-            }
-            for j in 0..ncols {
-                m[rank][j] /= scale;
-            }
-            for r in 0..nrows {
-                if r != rank && m[r][col].abs() > 1e-12 {
-                    let factor = m[r][col];
-                    for j in 0..ncols {
-                        m[r][j] -= factor * m[rank][j];
-                    }
-                }
-            }
-            pivots.push(col);
-            rank += 1;
-        }
-        (rank, pivots)
-    }
-
-    fn rref(rows: &[Vec<f64>], ncols: usize) -> Vec<Vec<f64>> {
-        let (_, m) = Self::row_echelon(rows, ncols);
-        m
+        self.to_dense().kernel_basis()
     }
 
     /// Convert to DenseMatrix.
@@ -268,8 +211,64 @@ impl SparseMatrix {
     }
 }
 
+/// Reduced row echelon form with partial pivoting. Returns the pivot columns.
+fn rref(rows: &[Vec<f64>], ncols: usize) -> (Vec<usize>, Vec<Vec<f64>>) {
+    let mut m = rows.to_vec();
+    let largest = m.iter().flatten().fold(0.0f64, |a, x| a.max(x.abs()));
+    let tol = largest * 1e-10;
+    let mut pivots = Vec::new();
+    for col in 0..ncols {
+        let rank = pivots.len();
+        let Some(best) =
+            (rank..m.len()).max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
+        else {
+            break;
+        };
+        if m[best][col].abs() <= tol {
+            continue;
+        }
+        m.swap(rank, best);
+        let scale = m[rank][col];
+        for j in 0..ncols {
+            m[rank][j] /= scale;
+        }
+        for r in 0..m.len() {
+            let factor = m[r][col];
+            if r != rank && factor != 0.0 {
+                for j in 0..ncols {
+                    m[r][j] -= factor * m[rank][j];
+                }
+            }
+        }
+        pivots.push(col);
+    }
+    (pivots, m)
+}
+
+#[derive(Deserialize)]
+struct RawDense {
+    rows: usize,
+    cols: usize,
+    data: Vec<Vec<f64>>,
+}
+
+impl TryFrom<RawDense> for DenseMatrix {
+    type Error = String;
+    fn try_from(r: RawDense) -> Result<Self, String> {
+        if r.data.len() != r.rows || r.data.iter().any(|row| row.len() != r.cols) {
+            return Err("matrix data does not match its shape".into());
+        }
+        Ok(Self {
+            rows: r.rows,
+            cols: r.cols,
+            data: r.data,
+        })
+    }
+}
+
 /// Dense matrix for stalk and restriction map computations.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "RawDense")]
 pub struct DenseMatrix {
     pub rows: usize,
     pub cols: usize,
@@ -382,59 +381,39 @@ impl DenseMatrix {
         r
     }
 
+    /// Numerical rank: pivots below 1e-10 of the largest entry count as zero.
     pub fn rank(&self) -> usize {
-        let (r, _) = SparseMatrix::row_echelon(&self.data, self.cols);
-        r
+        rref(&self.data, self.cols).0.len()
     }
 
     pub fn nullity(&self) -> usize {
         self.cols.saturating_sub(self.rank())
     }
 
+    /// Compute a basis for the kernel.
     pub fn kernel_basis(&self) -> Vec<Vec<f64>> {
-        let (rank, pivots) = SparseMatrix::row_echelon_with_pivots(&self.data, self.cols);
-        let n = self.cols;
-        if rank == n {
-            return Vec::new();
-        }
-        let pivot_set: std::collections::HashSet<usize> =
-            pivots.iter().take(rank).copied().collect();
-        let free_vars: Vec<usize> = (0..n).filter(|j| !pivot_set.contains(j)).collect();
-        let rref = SparseMatrix::rref(&self.data, self.cols);
-        let mut basis = Vec::new();
-        for &fv in &free_vars {
-            let mut v = vec![0.0; n];
-            v[fv] = 1.0;
-            for (row_idx, &pivot_col) in pivots.iter().take(rank).enumerate() {
-                if let Some(row) = rref.get(row_idx) {
-                    v[pivot_col] = -row[fv];
+        let (pivots, m) = rref(&self.data, self.cols);
+        let pivot_set: HashSet<usize> = pivots.iter().copied().collect();
+        (0..self.cols)
+            .filter(|j| !pivot_set.contains(j))
+            .map(|free| {
+                let mut v = vec![0.0; self.cols];
+                v[free] = 1.0;
+                for (row, &col) in pivots.iter().enumerate() {
+                    v[col] = -m[row][free];
                 }
-            }
-            basis.push(v);
-        }
-        basis
+                v
+            })
+            .collect()
     }
 
+    /// A basis of the column space: the pivot columns of the matrix.
     pub fn image_basis(&self) -> Vec<Vec<f64>> {
-        // The image is spanned by the columns; find linearly independent ones
-        let at = self.transpose();
-        at.kernel_basis(); // kernel of A^T tells us dependencies
-                           // Better: use rank to find pivot columns
-        let (_rank, _pivots) = SparseMatrix::row_echelon_with_pivots(&self.data, self.cols);
-        // Actually we need column pivot info. Let's do it via A^T.
-        let at_data = at.data.clone();
-        let (at_rank, at_pivots) = SparseMatrix::row_echelon_with_pivots(&at_data, at.cols);
-        // at_pivots are the pivot columns of A^T = pivot rows of A
-        // For image basis, we just need rank many independent columns
-        let mut basis = Vec::new();
-        for &col in &at_pivots[..at_rank] {
-            let mut column = vec![0.0; self.rows];
-            for i in 0..self.rows {
-                column[i] = self.data[i][col];
-            }
-            basis.push(column);
-        }
-        basis
+        let (pivots, _) = rref(&self.data, self.cols);
+        pivots
+            .iter()
+            .map(|&col| self.data.iter().map(|row| row[col]).collect())
+            .collect()
     }
 
     /// Check if matrix is approximately zero.
@@ -494,6 +473,8 @@ impl CellComplex {
         }
     }
 
+    /// Add a cell. Faces should be added before the cells that use them;
+    /// [`CellComplex::validate`] reports anything that is not simplicial.
     pub fn add_cell(
         &mut self,
         id: usize,
@@ -503,7 +484,8 @@ impl CellComplex {
     ) {
         let mut cell = Cell::new(id, dimension, vertices);
         cell.faces = faces;
-        // Register cofaces
+
+        // Update cofaces of each face
         for &face_id in &cell.faces {
             if let Some(fc) = self.cells.iter_mut().find(|c| c.id == face_id) {
                 fc.cofaces.push(id);
@@ -511,6 +493,49 @@ impl CellComplex {
         }
         self.cells.push(cell);
         self.dimension = self.dimension.max(dimension);
+    }
+
+    /// Check that the cells form a simplicial complex: unique ids, a k-cell
+    /// has k+1 distinct vertices and exactly its k+1 facets as faces.
+    pub fn validate(&self) -> Result<(), SheafError> {
+        let bad = |id: usize, why: &str| Err(SheafError::BadComplex(format!("cell {id}: {why}")));
+        let mut by_id = HashMap::new();
+        let mut simplices = HashSet::new();
+        let mut top = 0;
+        for c in &self.cells {
+            if by_id.insert(c.id, c).is_some() {
+                return bad(c.id, "id used twice");
+            }
+            let mut v = c.vertices.clone();
+            v.sort_unstable();
+            v.dedup();
+            if v.len() != c.vertices.len() || c.dimension.checked_add(1) != Some(v.len()) {
+                return bad(c.id, "a k-cell needs k+1 distinct vertices");
+            }
+            if !simplices.insert(v) {
+                return bad(c.id, "same vertices as another cell");
+            }
+            top = top.max(c.dimension);
+        }
+        if top != self.dimension {
+            return Err(SheafError::BadComplex("wrong complex dimension".into()));
+        }
+        for c in &self.cells {
+            let want = if c.dimension == 0 { 0 } else { c.dimension + 1 };
+            let distinct: HashSet<_> = c.faces.iter().collect();
+            if c.faces.len() != want || distinct.len() != want {
+                return bad(c.id, "wrong number of faces");
+            }
+            for f in &c.faces {
+                match by_id.get(f) {
+                    Some(f)
+                        if f.dimension + 1 == c.dimension
+                            && f.vertices.iter().all(|v| c.vertices.contains(v)) => {}
+                    _ => return bad(c.id, "a face is missing or does not fit"),
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn cell(&self, id: usize) -> Option<&Cell> {
@@ -566,36 +591,28 @@ impl CellComplex {
         self.boundary_matrix(k + 1).transpose()
     }
 
-    /// Determine the incidence sign of face_id in cell.
+    /// Sign of a face in the boundary of a cell, from the two vertex orders.
     fn incidence_sign(&self, cell: &Cell, face_id: usize) -> f64 {
-        // For simplices: sign is (-1)^i where i is the position of the omitted vertex
-        // For a k-cell with vertices [v0,...,vk] and a face missing vertex vi, sign = (-1)^i
-        let face = match self.cell(face_id) {
-            Some(f) => f,
-            None => return 1.0,
+        let Some(face) = self.cell(face_id) else {
+            return 1.0;
         };
-
-        // Find which vertex of cell is missing from face
-        let missing: Vec<usize> = cell
+        // position of each face vertex within the cell
+        let pos: Vec<usize> = face
             .vertices
             .iter()
-            .filter(|v| !face.vertices.contains(v))
-            .copied()
+            .filter_map(|v| cell.vertices.iter().position(|w| w == v))
             .collect();
-
-        if missing.len() == 1 {
-            // Find index of missing vertex in cell's vertex list
-            if let Some(idx) = cell.vertices.iter().position(|&v| v == missing[0]) {
-                if idx % 2 == 0 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            } else {
-                1.0
-            }
-        } else {
+        let missing = (0..cell.vertices.len())
+            .find(|i| !pos.contains(i))
+            .unwrap_or(0);
+        let inversions = (0..pos.len())
+            .flat_map(|i| (i + 1..pos.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| pos[i] > pos[j])
+            .count();
+        if (missing + inversions) % 2 == 0 {
             1.0
+        } else {
+            -1.0
         }
     }
 
@@ -626,43 +643,28 @@ impl CellComplex {
         chi
     }
 
-    /// Check connectivity: a complex is connected if its 1-skeleton graph is connected.
+    /// Check if the complex is connected (the 1-skeleton is connected).
     pub fn is_connected(&self) -> bool {
-        let vertices: Vec<&Cell> = self.cells_of_dimension(0).into_iter().collect();
-        if vertices.is_empty() {
+        let verts = self.cells_of_dimension(0);
+        let Some(first) = verts.first() else {
             return true;
-        }
-        let n = vertices.len();
-        if n == 1 {
-            return true;
-        }
-        let v_ids: Vec<usize> = vertices.iter().map(|c| c.id).collect();
-        let mut visited = vec![false; n];
-        let mut stack = vec![0];
-
-        while let Some(idx) = stack.pop() {
-            if visited[idx] {
-                continue;
-            }
-            visited[idx] = true;
-            let v_id = v_ids[idx];
-            // Find all edges incident to this vertex
-            let vertex = self.cell(v_id).unwrap();
-            for &edge_id in &vertex.cofaces {
-                let edge = self.cell(edge_id).unwrap();
-                // Find the other vertex
-                for &other_v in &edge.vertices {
-                    if other_v != v_id {
-                        if let Some(other_idx) = v_ids.iter().position(|&x| x == other_v) {
-                            if !visited[other_idx] {
-                                stack.push(other_idx);
-                            }
-                        }
-                    }
+        };
+        let edges = self.cells_of_dimension(1);
+        let mut seen: HashSet<usize> = first.vertices.iter().copied().collect();
+        loop {
+            let before = seen.len();
+            for e in &edges {
+                if e.vertices.iter().any(|v| seen.contains(v)) {
+                    seen.extend(e.vertices.iter().copied());
                 }
             }
+            if seen.len() == before {
+                break;
+            }
         }
-        visited.iter().all(|&v| v)
+        verts
+            .iter()
+            .all(|c| c.vertices.iter().all(|v| seen.contains(v)))
     }
 }
 
@@ -672,7 +674,7 @@ pub struct CellularSheaf {
     pub complex: CellComplex,
     /// cell_id -> dimension of stalk F(σ)
     pub stalks: HashMap<usize, usize>,
-    /// (σ, τ) -> restriction map F(σ⪯τ): F(τ) → F(σ)
+    /// (σ, τ) -> restriction map F(σ⪯τ): F(σ) → F(τ)
     #[serde(
         serialize_with = "serialize_pair_map",
         deserialize_with = "deserialize_pair_map"
@@ -694,7 +696,7 @@ impl CellularSheaf {
         self.stalks.insert(cell_id, dim);
     }
 
-    /// Set the restriction map F(σ⪯τ): F(τ) → F(σ) for face relation σ⪯τ.
+    /// Set the restriction map F(σ⪯τ): F(σ) → F(τ) for face relation σ⪯τ.
     pub fn set_restriction(&mut self, sigma: usize, tau: usize, map: DenseMatrix) {
         self.restriction_maps.insert((sigma, tau), map);
     }
@@ -713,35 +715,46 @@ impl CellularSheaf {
             .sum()
     }
 
-    /// Verify functoriality: F(σ⪯σ) = id and F(σ⪯ρ) = F(σ⪯τ) ∘ F(τ⪯ρ) for σ⪯τ⪯ρ.
+    /// Check the sheaf laws: identity maps are identities, and every way of
+    /// going from a cell up two dimensions gives the same composite map.
     pub fn verify_functoriality(&self) -> bool {
         let tol = 1e-10;
-        // Check identity restrictions
         for cell in &self.complex.cells {
             if let Some(rmap) = self.restriction_maps.get(&(cell.id, cell.id)) {
-                let id = DenseMatrix::identity(self.stalk_dimension(cell.id));
-                if !rmap.approx_eq(&id, tol) {
+                let d = self.stalk_dimension(cell.id);
+                if d > MAX_COCHAIN_DIM
+                    || rmap.rows != d
+                    || !rmap.approx_eq(&DenseMatrix::identity(d), tol)
+                {
                     return false;
                 }
             }
         }
-
-        // Check composition: for each triple σ⪯τ⪯ρ
-        for sigma in &self.complex.cells {
-            for &tau_id in &sigma.faces {
-                if let Some(tau) = self.complex.cell(tau_id) {
-                    for &rho_id in &tau.faces {
-                        // σ⪯τ⪯ρ => F(σ⪯ρ) should equal F(σ⪯τ) ∘ F(τ⪯ρ)
-                        let f_st = self.restriction_maps.get(&(sigma.id, tau_id));
-                        let f_tr = self.restriction_maps.get(&(tau_id, rho_id));
-                        let f_sr = self.restriction_maps.get(&(sigma.id, rho_id));
-
-                        if let (Some(fst), Some(ftr), Some(fsr)) = (f_st, f_tr, f_sr) {
-                            let composition = fst.multiply(ftr);
-                            if !composition.approx_eq(fsr, tol) {
-                                return false;
-                            }
-                        }
+        for top in &self.complex.cells {
+            let mut composite: HashMap<usize, DenseMatrix> = HashMap::new();
+            for &mid in &top.faces {
+                let Some(middle) = self.complex.cell(mid) else {
+                    return false;
+                };
+                for &low in &middle.faces {
+                    let (Some(up), Some(down)) = (
+                        self.restriction_maps.get(&(mid, top.id)),
+                        self.restriction_maps.get(&(low, mid)),
+                    ) else {
+                        continue;
+                    };
+                    if up.cols != down.rows {
+                        return false;
+                    }
+                    let c = up.multiply(down);
+                    let first = composite.entry(low).or_insert_with(|| {
+                        self.restriction_maps
+                            .get(&(low, top.id))
+                            .unwrap_or(&c)
+                            .clone()
+                    });
+                    if !c.approx_eq(first, tol) {
+                        return false;
                     }
                 }
             }
@@ -749,109 +762,61 @@ impl CellularSheaf {
         true
     }
 
-    /// Build the sheaf coboundary operator matrix δₖᶠ: Cᵏ(F) → Cᵏ⁺¹(F)
-    /// Cᵏ(F) = ⊕ F(σ) for σ in k-cells
-    /// For a (k+1)-cell τ and its face σ, the block is the restriction F(σ⪯τ)
-    pub fn coboundary_matrix(&self, k: usize) -> SparseMatrix {
-        let k_cells: Vec<&Cell> = self.complex.cells_of_dimension(k).into_iter().collect();
-        let k1_cells: Vec<&Cell> = self.complex.cells_of_dimension(k + 1).into_iter().collect();
-
-        // Compute offsets into C^k
-        let mut offsets_k: HashMap<usize, usize> = HashMap::new();
-        let mut off = 0;
-        for c in &k_cells {
-            offsets_k.insert(c.id, off);
-            off += self.stalk_dimension(c.id);
-        }
-        let total_k = off;
-
-        let mut offsets_k1: HashMap<usize, usize> = HashMap::new();
-        off = 0;
-        for c in &k1_cells {
-            offsets_k1.insert(c.id, off);
-            off += self.stalk_dimension(c.id);
-        }
-        let total_k1 = off;
-
-        let mut mat = SparseMatrix::new(total_k1, total_k);
-
-        for (row, tau) in k1_cells.iter().enumerate() {
-            let _row = row; // just for clarity
-            let tau_offset = offsets_k1[&tau.id];
+    /// The sheaf coboundary from k-cochains to (k+1)-cochains.
+    ///
+    /// Each face relation needs a restriction map from the face's stalk to the
+    /// cell's stalk (rows = cell stalk, columns = face stalk) unless one of the
+    /// two stalks is zero.
+    pub fn coboundary_matrix(&self, k: usize) -> Result<SparseMatrix, SheafError> {
+        self.complex.validate()?;
+        let layout = |dim: usize| -> Result<(HashMap<usize, usize>, usize), SheafError> {
+            let mut offsets = HashMap::new();
+            let mut total = 0usize;
+            for c in self.complex.cells_of_dimension(dim) {
+                offsets.insert(c.id, total);
+                total = total.saturating_add(self.stalk_dimension(c.id));
+                if total > MAX_COCHAIN_DIM {
+                    return Err(SheafError::TooLarge);
+                }
+            }
+            Ok((offsets, total))
+        };
+        let (from, ncols) = layout(k)?;
+        let (to, nrows) = layout(k.saturating_add(1))?;
+        let mut mat = SparseMatrix::new(nrows, ncols);
+        for tau in self.complex.cells_of_dimension(k.saturating_add(1)) {
             let tau_dim = self.stalk_dimension(tau.id);
-
-            for &sigma_id in &tau.faces {
-                let sigma = match self.complex.cell(sigma_id) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                if sigma.dimension != k {
+            for &sigma in &tau.faces {
+                let sigma_dim = self.stalk_dimension(sigma);
+                if tau_dim == 0 || sigma_dim == 0 {
                     continue;
                 }
-                let sigma_offset = offsets_k[&sigma_id];
-                let sigma_dim = self.stalk_dimension(sigma_id);
-
-                // Get restriction map F(σ⪯τ): F(τ) → F(σ)
-                // But for coboundary, we need the dual direction
-                // δₖ maps Cᵏ → Cᵏ⁺¹
-                // For the incidence σ⪯τ with sign ε, the block is ε * F(σ⪯τ)ᵀ or ε * F(σ⪯τ)
-                // Standard sheaf coboundary: for each face σ of τ, block is F(σ⪯τ) with sign
-                let sign = self.complex.incidence_sign(tau, sigma_id);
-
-                if let Some(rmap) = self.restriction_maps.get(&(sigma_id, tau.id)) {
-                    // rmap has shape (sigma_dim, tau_dim)
-                    // In the coboundary, for position (tau_offset+i, sigma_offset+j):
-                    // This maps from the sigma stalk to tau stalk
-                    // Actually the coboundary goes C^k -> C^{k+1}
-                    // The block for (τ, σ) pair in the coboundary is sign * rmap^T
-                    // No wait. Let me think again.
-                    // δₖ: Cᵏ(F) → Cᵏ⁺¹(F)
-                    // For s in Cᵏ(F) (assignment to k-cells):
-                    // (δₖs)(τ) = Σ_{σ face of τ} ε(σ,τ) * F(σ⪯τ)(s(σ))
-                    // Wait that's not right either.
-                    //
-                    // Actually: Cᵏ(F) = ⊕_{σ k-cell} F(σ)
-                    // δₖ: Cᵏ(F) → Cᵏ⁺¹(F)
-                    // (δₖs)(τ) = Σ_{σ face of τ, dim(σ)=k} ε(σ,τ) * F(σ⪯τ)(s(σ))...
-                    // Hmm, but F(σ⪯τ): F(τ) → F(σ), going the wrong direction.
-                    //
-                    // The correct formula: for the sheaf coboundary,
-                    // we use the transpose of restriction maps.
-                    // δₖ maps Cᵏ = ⊕F(σ) to Cᵏ⁺¹ = ⊕F(τ)
-                    // For (τ, σ face of τ): block is ε * F(σ⪯τ)^T : F(σ) → F(τ)
-                    // This doesn't quite make sense dimensionally.
-                    //
-                    // Let me use the standard construction:
-                    // C₀(F) = ⊕_{v vertex} F(v), C₁(F) = ⊕_{e edge} F(e)
-                    // δ₀: C₀ → C₁ given by: for edge e = (u,v),
-                    //   (δ₀s)(e) = F(v⪯e)(s(v)) - F(u⪯e)(s(u))
-                    // Hmm, restriction maps go F(e) → F(v), so we need transpose.
-                    //
-                    // Actually the standard sheaf coboundary is:
-                    // (δ₀s)(e) = F(u⪯e)^T s(u) summed appropriately... no.
-                    //
-                    // Let me just use: for each incidence (σ,τ) with sign ε,
-                    // the coboundary block for position τ,σ is ε * rmap^T
-                    // where rmap = F(σ⪯τ): F(τ) → F(σ) has shape (dim_F(σ), dim_F(τ))
-                    // So rmap^T has shape (dim_F(τ), dim_F(σ)) which maps F(σ) → F(τ) ✓
-
-                    let rmap_t = rmap.transpose();
-                    for i in 0..tau_dim {
-                        for j in 0..sigma_dim {
-                            let val = sign * rmap_t.get(i, j);
-                            if val.abs() > 1e-15 {
-                                mat.set(
-                                    tau_offset + i,
-                                    sigma_offset + j,
-                                    mat.get(tau_offset + i, sigma_offset + j) + val,
-                                );
-                            }
+                let name = format!("face {sigma} of cell {}", tau.id);
+                let Some(map) = self.restriction_maps.get(&(sigma, tau.id)) else {
+                    return Err(SheafError::BadMap(format!("none for {name}")));
+                };
+                if map.rows != tau_dim
+                    || map.cols != sigma_dim
+                    || map.data.len() != tau_dim
+                    || map.data.iter().any(|r| r.len() != sigma_dim)
+                {
+                    return Err(SheafError::BadMap(format!(
+                        "{name} must be {tau_dim} by {sigma_dim}"
+                    )));
+                }
+                let sign = self.complex.incidence_sign(tau, sigma);
+                for i in 0..tau_dim {
+                    for j in 0..sigma_dim {
+                        let v = map.data[i][j];
+                        if !v.is_finite() {
+                            return Err(SheafError::BadMap(format!("{name} is not finite")));
                         }
+                        mat.set(to[&tau.id] + i, from[&sigma] + j, sign * v);
                     }
                 }
             }
         }
-        mat
+        Ok(mat)
     }
 }
 
@@ -867,7 +832,7 @@ impl<'a> CoboundaryOperator<'a> {
         Self { sheaf, degree }
     }
 
-    pub fn matrix(&self) -> SparseMatrix {
+    pub fn matrix(&self) -> Result<SparseMatrix, SheafError> {
         self.sheaf.coboundary_matrix(self.degree)
     }
 }
@@ -888,80 +853,61 @@ impl SheafLaplacian {
         }
     }
 
-    /// Compute eigenvalues using QR iteration (for symmetric matrices).
+    /// Eigenvalues of the symmetric Laplacian, sorted, by cyclic Jacobi
+    /// rotations. All NaN if the matrix is not square and finite.
     pub fn eigenvalues(&self) -> Vec<f64> {
-        if self.dimension == 0 {
-            return Vec::new();
+        let mut a = self.matrix.data.clone();
+        let n = a.len();
+        if a.iter()
+            .any(|r| r.len() != n || r.iter().any(|x| !x.is_finite()))
+        {
+            return vec![f64::NAN; n];
         }
-        // Simple power iteration + deflation for symmetric matrices
-        // For robustness, use iterative approach
-        let n = self.dimension;
-        let mut eigenvals = Vec::new();
-        let current = self.matrix.clone();
-
-        // Use Jacobi eigenvalue algorithm for symmetric matrices
-        let mut a = current.data.clone();
-        for _iter in 0..100 * n {
-            // Find largest off-diagonal element
-            let mut max_val = 0.0f64;
-            let mut max_i = 0;
-            let mut max_j = 1;
+        let scale = a.iter().flatten().fold(0.0f64, |m, x| m.max(x.abs()));
+        for _sweep in 0..100 {
+            let mut off = 0.0f64;
             for i in 0..n {
-                for j in (i + 1)..n {
-                    if a[i][j].abs() > max_val {
-                        max_val = a[i][j].abs();
-                        max_i = i;
-                        max_j = j;
+                for j in i + 1..n {
+                    off = off.max(a[i][j].abs());
+                }
+            }
+            if off <= scale * 1e-14 {
+                let mut values: Vec<f64> = (0..n).map(|i| a[i][i]).collect();
+                values.sort_by(f64::total_cmp);
+                return values;
+            }
+            for i in 0..n {
+                for j in i + 1..n {
+                    if a[i][j] == 0.0 {
+                        continue;
+                    }
+                    let theta = 0.5 * (2.0 * a[i][j]).atan2(a[i][i] - a[j][j]);
+                    let (s, c) = theta.sin_cos();
+                    for row in a.iter_mut() {
+                        let (x, y) = (row[i], row[j]);
+                        row[i] = c * x + s * y;
+                        row[j] = c * y - s * x;
+                    }
+                    for k in 0..n {
+                        let (x, y) = (a[i][k], a[j][k]);
+                        a[i][k] = c * x + s * y;
+                        a[j][k] = c * y - s * x;
                     }
                 }
             }
-            if max_val < 1e-12 {
-                break;
-            }
-
-            // Compute rotation
-            let (i, j) = (max_i, max_j);
-            let theta = if (a[i][i] - a[j][j]).abs() < 1e-15 {
-                std::f64::consts::FRAC_PI_4
-            } else {
-                0.5_f64 * (2.0_f64 * a[i][j] / (a[i][i] - a[j][j])).atan()
-            };
-            let c = theta.cos();
-            let s = theta.sin();
-
-            // Apply Givens rotation
-            let mut new_a = a.clone();
-            for k in 0..n {
-                if k != i && k != j {
-                    new_a[i][k] = c * a[i][k] + s * a[j][k];
-                    new_a[k][i] = new_a[i][k];
-                    new_a[j][k] = -s * a[i][k] + c * a[j][k];
-                    new_a[k][j] = new_a[j][k];
-                }
-            }
-            new_a[i][i] = c * c * a[i][i] + 2.0 * s * c * a[i][j] + s * s * a[j][j];
-            new_a[j][j] = s * s * a[i][i] - 2.0 * s * c * a[i][j] + c * c * a[j][j];
-            new_a[i][j] = 0.0;
-            new_a[j][i] = 0.0;
-            a = new_a;
         }
-
-        for i in 0..n {
-            eigenvals.push(a[i][i]);
-        }
-        eigenvals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        eigenvals
+        vec![f64::NAN; n]
     }
 
-    /// Spectral gap: smallest nonzero eigenvalue.
+    /// The smallest eigenvalue above 1e-10 of the largest one: 0.0 if there is
+    /// none, NaN if the eigenvalues are not known.
     pub fn spectral_gap(&self) -> f64 {
-        let evals = self.eigenvalues();
-        evals
-            .iter()
-            .filter(|&&e| e > 1e-10)
-            .cloned()
-            .next()
-            .unwrap_or(0.0)
+        let values = self.eigenvalues();
+        if values.iter().any(|v| v.is_nan()) {
+            return f64::NAN;
+        }
+        let tol = values.last().copied().unwrap_or(0.0) * 1e-10;
+        values.into_iter().find(|&v| v > tol).unwrap_or(0.0)
     }
 
     /// Check if v is harmonic: Lv = 0.
@@ -994,54 +940,42 @@ pub struct SheafCohomology {
 }
 
 impl SheafCohomology {
-    /// Compute sheaf cohomology from a cellular sheaf.
-    pub fn compute(sheaf: &CellularSheaf) -> Self {
+    /// Cohomology from the ranks of the coboundary matrices. Fails if the
+    /// complex is not simplicial or the maps do not form a sheaf.
+    pub fn compute(sheaf: &CellularSheaf) -> Result<Self, SheafError> {
+        let d0 = sheaf.coboundary_matrix(0)?.to_dense();
+        let d1 = sheaf.coboundary_matrix(1)?.to_dense();
+        if !sheaf.verify_functoriality() {
+            return Err(SheafError::NotASheaf);
+        }
         let betti = sheaf.complex.betti_numbers();
-
-        // Sheaf coboundary δ₀: C⁰(F) → C¹(F)
-        let d0 = sheaf.coboundary_matrix(0);
-        let d0_t = d0.transpose();
-
-        // Sheaf coboundary δ₁: C¹(F) → C²(F)
-        let d1 = sheaf.coboundary_matrix(1);
-        let d1_t = d1.transpose();
-
-        // Laplacian L₀ = δ₀*δ₀ + δ₀δ₀* on 0-cochains
-        // Actually L₀ = δ₀ᵀδ₀ (the "up" Laplacian on 0-cochains)
-        // And L₁ = δ₁ᵀδ₁ + δ₀δ₀ᵀ on 1-cochains
-        //
-        // For H⁰ = ker(L₀) where L₀ = δ₀ᵀδ₀ (on 0-cochains, only the "up" part)
-        // Actually the full sheaf Laplacian L₀ = δ₀δ₀ᵀ + ... but since δ₋₁ doesn't exist:
-        // L₀ = δ₀ᵀδ₀ (this is the 0-th Laplacian)
-
-        let l0_sparse = d0_t.multiply(&d0);
-        let l0 = l0_sparse.to_dense();
-
-        // For H¹, L₁ = δ₁ᵀδ₁ + δ₀δ₀ᵀ
-        let l1_up = d1_t.multiply(&d1);
-        let l1_down = d0.multiply(&d0_t);
-        let l1_sparse = l1_up.add(&l1_down);
-        let l1 = l1_sparse.to_dense();
-
-        // H⁰ = ker(L₀)
-        let h0_basis = l0.kernel_basis();
+        let l0 = d0.transpose().multiply(&d0);
+        let l1 = d1
+            .transpose()
+            .multiply(&d1)
+            .add(&d0.multiply(&d0.transpose()));
+        if l0
+            .data
+            .iter()
+            .chain(&l1.data)
+            .flatten()
+            .any(|x| !x.is_finite())
+        {
+            return Err(SheafError::BadMap("entries are too large".into()));
+        }
+        let h0_basis = d0.kernel_basis();
         let h0_dimension = h0_basis.len();
+        // dim H1 = dim ker d1 - rank d0, where d0 has rank cols - h0
+        let h1_dimension = d1.nullity().saturating_sub(d0.cols - h0_dimension);
 
-        // H¹ = ker(L₁) / im(δ₀ᵀ) ... but via Hodge theory:
-        // dim H¹ = dim ker(L₁) - dim ker(L₀) ... no
-        // Actually: Hodge decomposition gives dim H^k = dim harmonic k-forms = dim ker(L_k)
-        // So H¹ = ker(L₁)
-        let h1_basis = l1.kernel_basis();
-        let h1_dimension = h1_basis.len();
-
-        SheafCohomology {
+        Ok(SheafCohomology {
             h0_dimension,
             h1_dimension,
             betti,
             h0_basis,
             laplacian_0_matrix: l0,
             laplacian_1_matrix: l1,
-        }
+        })
     }
 
     /// Basis for H⁰ (global sections).
@@ -1152,7 +1086,10 @@ pub fn constant_sheaf(complex: &CellComplex) -> CellularSheaf {
     sheaf
 }
 
-/// Orientation sheaf: stalks = ℝ, restrictions alternate sign based on orientation.
+/// A sign-twisted sheaf: each map is the incidence sign of its face. On a graph
+/// a section has x_a = -x_b on every edge, so H0 is non-zero only for bipartite
+/// parts. On complexes with 2-cells these maps do not form a sheaf and
+/// `SheafCohomology::compute` refuses them.
 pub fn orientation_sheaf(complex: &CellComplex) -> CellularSheaf {
     let mut sheaf = CellularSheaf::new(complex.clone());
     let id = DenseMatrix::identity(1);
@@ -1480,9 +1417,11 @@ mod tests {
     fn test_orientation_sheaf_functoriality() {
         let cx = triangle_complex();
         let sheaf = orientation_sheaf(&cx);
-        assert!(
-            sheaf.verify_functoriality(),
-            "Orientation sheaf must be functorial"
+        // the two paths from a vertex to the triangle disagree in sign
+        assert!(!sheaf.verify_functoriality());
+        assert_eq!(
+            SheafCohomology::compute(&sheaf).unwrap_err(),
+            SheafError::NotASheaf
         );
     }
 
@@ -1502,7 +1441,7 @@ mod tests {
         // Constant sheaf on contractible space: H⁰ = ℝ (1 global section)
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h0_dimension, 1,
             "H⁰ of constant sheaf on triangle should be 1"
@@ -1513,7 +1452,7 @@ mod tests {
     fn test_constant_sheaf_triangle_h1() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h1_dimension, 0,
             "H¹ of constant sheaf on triangle should be 0"
@@ -1525,7 +1464,7 @@ mod tests {
         // Constant sheaf on S¹: H⁰ = ℝ
         let cx = circle_complex(5);
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h0_dimension, 1,
             "H⁰ of constant sheaf on S¹ should be 1"
@@ -1537,7 +1476,7 @@ mod tests {
         // Constant sheaf on S¹: H¹ = ℝ
         let cx = circle_complex(5);
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h1_dimension, 1,
             "H¹ of constant sheaf on S¹ should be 1"
@@ -1548,7 +1487,7 @@ mod tests {
     fn test_constant_sheaf_tetrahedron_h0() {
         let cx = tetrahedron_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h0_dimension, 1,
             "H⁰ of constant sheaf on S² should be 1"
@@ -1559,7 +1498,7 @@ mod tests {
     fn test_constant_sheaf_tetrahedron_h1() {
         let cx = tetrahedron_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h1_dimension, 0,
             "H¹ of constant sheaf on S² should be 0"
@@ -1570,7 +1509,7 @@ mod tests {
     fn test_global_sections_constant_triangle() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let gs = cohom.global_sections();
         assert_eq!(gs.len(), 1);
         // Global section should be constant (same value at all vertices)
@@ -1583,7 +1522,7 @@ mod tests {
         // Theorem: sheaf cohomology with constant sheaf should agree with cellular cohomology
         let cx = circle_complex(5);
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(
             cohom.h0_dimension, cohom.betti[0],
             "H⁰ should equal β₀ for constant sheaf"
@@ -1598,7 +1537,7 @@ mod tests {
     fn test_sheaf_cohomology_specializes_triangle() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(cohom.h0_dimension, cohom.betti[0]);
         assert_eq!(cohom.h1_dimension, cohom.betti[1]);
     }
@@ -1609,7 +1548,7 @@ mod tests {
     fn test_laplacian_eigenvalues_triangle() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let evals = lap.eigenvalues();
         // Should have one zero eigenvalue (constant functions are harmonic)
@@ -1621,7 +1560,7 @@ mod tests {
     fn test_laplacian_spectral_gap() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let gap = lap.spectral_gap();
         assert!(
@@ -1635,7 +1574,7 @@ mod tests {
         // Theorem: energy of harmonic section = 0
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let harmonic = lap.harmonic_space();
         for v in &harmonic {
@@ -1652,7 +1591,7 @@ mod tests {
     fn test_is_harmonic() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let harmonic = lap.harmonic_space();
         for v in &harmonic {
@@ -1664,7 +1603,7 @@ mod tests {
     fn test_nonzero_vector_not_harmonic() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         if lap.dimension >= 2 {
             // A random vector probably isn't harmonic
@@ -1681,7 +1620,7 @@ mod tests {
         // Theorem: spectral gap > 0 => unique global section (for connected complex with constant sheaf)
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let gap = lap.spectral_gap();
         if gap > 0.0 && cx.is_connected() {
@@ -1695,7 +1634,7 @@ mod tests {
         // Sheaf Laplacian should be positive semidefinite: v^T L v >= 0 for all v
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let n = lap.dimension;
         // Test a few random-ish vectors
@@ -1710,7 +1649,7 @@ mod tests {
     fn test_laplacian_1_dimension_circle() {
         let cx = circle_complex(4);
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let l1 = cohom.laplacian_1();
         assert_eq!(l1.rows, 4); // 4 edges
         assert_eq!(l1.cols, 4);
@@ -1722,7 +1661,7 @@ mod tests {
     fn test_orientation_sheaf_circle_h0() {
         let cx = circle_complex(5);
         let sheaf = orientation_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         // Orientation sheaf on S¹: H⁰ = 0 (no global sections that are compatible)
         // Actually depends on the implementation. Let me check.
         // For an orientable manifold, the orientation sheaf has H⁰ = 0.
@@ -1740,7 +1679,7 @@ mod tests {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
         let d0 = CoboundaryOperator::new(&sheaf, 0);
-        let m = d0.matrix();
+        let m = d0.matrix().unwrap();
         assert_eq!(m.cols, 3); // 3 vertices
         assert_eq!(m.rows, 3); // 3 edges
     }
@@ -1750,7 +1689,7 @@ mod tests {
         let cx = circle_complex(4);
         let sheaf = constant_sheaf(&cx);
         let d0 = CoboundaryOperator::new(&sheaf, 0);
-        let m = d0.matrix();
+        let m = d0.matrix().unwrap();
         assert_eq!(m.cols, 4);
         assert_eq!(m.rows, 4);
     }
@@ -1830,7 +1769,7 @@ mod tests {
     fn test_serde_cohomology() {
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let json = serde_json::to_string(&cohom).unwrap();
         let cohom2: SheafCohomology = serde_json::from_str(&json).unwrap();
         assert_eq!(cohom2.h0_dimension, cohom.h0_dimension);
@@ -1874,7 +1813,7 @@ mod tests {
         // Theorem: H⁰(F) = global sections
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let gs = cohom.global_sections();
         assert_eq!(cohom.h0_dimension, gs.len());
 
@@ -1913,7 +1852,7 @@ mod tests {
         for n in [3, 4, 5, 10] {
             let cx = circle_complex(n);
             let sheaf = constant_sheaf(&cx);
-            let cohom = SheafCohomology::compute(&sheaf);
+            let cohom = SheafCohomology::compute(&sheaf).unwrap();
             assert_eq!(cohom.h0_dimension, 1, "H⁰ = 1 for S¹ with {} vertices", n);
             assert_eq!(cohom.h1_dimension, 1, "H¹ = 1 for S¹ with {} vertices", n);
         }
@@ -1934,7 +1873,7 @@ mod tests {
                 sheaf.set_restriction(face_id, cell.id, id2.clone());
             }
         }
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         // With 2-dim stalks and identity restrictions, H⁰ should be 2
         assert_eq!(
             cohom.h0_dimension, 2,
@@ -1949,7 +1888,7 @@ mod tests {
         let cx = triangle_complex();
         let sheaf = CellularSheaf::new(cx.clone());
         // No stalks set => all dimensions 0
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         assert_eq!(cohom.h0_dimension, 0);
         assert_eq!(cohom.h1_dimension, 0);
     }
@@ -1959,7 +1898,7 @@ mod tests {
         // Sheaf Laplacian should be symmetric
         let cx = triangle_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let l0 = cohom.laplacian_0();
         let l0t = l0.transpose();
         assert!(l0.approx_eq(&l0t, 1e-10), "Laplacian should be symmetric");
@@ -1969,7 +1908,7 @@ mod tests {
     fn test_laplacian_1_symmetry() {
         let cx = circle_complex(4);
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let l1 = cohom.laplacian_1();
         let l1t = l1.transpose();
         assert!(l1.approx_eq(&l1t, 1e-10), "L₁ should be symmetric");
@@ -1992,7 +1931,7 @@ mod tests {
     fn test_tetrahedron_laplacian_eigenvalues() {
         let cx = tetrahedron_complex();
         let sheaf = constant_sheaf(&cx);
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         let lap = cohom.sheaf_laplacian_0();
         let evals = lap.eigenvalues();
         // One zero eigenvalue for S²
@@ -2018,8 +1957,8 @@ mod tests {
         }
         sheaf.set_stalk(6, 2); // triangle
 
-        // Restriction: edge → vertex projects onto first coordinate
-        let proj = DenseMatrix::from_vec(1, 2, vec![1.0, 0.0]);
+        // Restriction: vertex → edge puts the value in the first coordinate
+        let proj = DenseMatrix::from_vec(2, 1, vec![1.0, 0.0]);
         let id1 = DenseMatrix::identity(1);
         let id2 = DenseMatrix::identity(2);
 
@@ -2042,8 +1981,8 @@ mod tests {
                 }
             }
         }
-        let cohom = SheafCohomology::compute(&sheaf);
+        let cohom = SheafCohomology::compute(&sheaf).unwrap();
         // With projection, some compatibility constraints
-        assert!(cohom.h0_dimension >= 0);
+        assert_eq!(cohom.h0_dimension, 1);
     }
 }

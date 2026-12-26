@@ -9,15 +9,14 @@ Cellular sheaf cohomology in Rust — coboundary operators, sheaf Laplacians, sp
 3. [Architecture](#architecture)
 4. [API Reference](#api-reference)
 5. [Examples](#examples)
-6. [Theorems Verified](#theorems-verified)
-7. [Installation & Usage](#installation--usage)
-8. [License](#license)
+6. [Installation & Usage](#installation--usage)
+7. [License](#license)
 
 ---
 
 ## Overview
 
-A **cellular sheaf** F on a cell complex X assigns a vector space F(σ) (the *stalk*) to each cell σ, and linear *restriction maps* F(σ⪯τ): F(τ) → F(σ) for each face relation, satisfying functoriality conditions.
+A **cellular sheaf** F on a cell complex X assigns a vector space F(σ) (the *stalk*) to each cell σ, and linear *restriction maps* F(σ⪯τ): F(σ) → F(τ) for each face relation, satisfying functoriality conditions.
 
 This library computes:
 - **Sheaf cohomology** H⁰(F) and H¹(F) via Hodge theory (kernel of the sheaf Laplacian)
@@ -25,7 +24,7 @@ This library computes:
 - **Cellular (co)homology** — Betti numbers, Euler characteristic, boundary/coboundary matrices
 - **Functoriality verification** of restriction maps
 
-All results are verified against 73 property-based tests covering every theorem and invariant.
+Ranks are numerical: a pivot below 1e-10 of the largest entry counts as zero. Complexes must be simplicial, and one cochain space may hold at most 2000 numbers; anything else is returned as a `SheafError`.
 
 ---
 
@@ -53,11 +52,11 @@ The **Euler characteristic** is the alternating sum:
 
 A **cellular sheaf** F on a cell complex X assigns:
 - A **stalk** (vector space) F(σ) to each cell σ
-- A **restriction map** F(σ⪯τ): F(τ) → F(σ) for each face relation σ ⪯ τ
+- A **restriction map** F(σ⪯τ): F(σ) → F(τ) for each face relation σ ⪯ τ
 
 These must satisfy the **functoriality** axioms:
 1. F(σ⪯σ) = id (identity on stalks)
-2. F(σ⪯ρ) = F(σ⪯τ) ∘ F(τ⪯ρ) for σ ⪯ τ ⪯ ρ (composition)
+2. F(σ⪯ρ) = F(τ⪯ρ) ∘ F(σ⪯τ) for σ ⪯ τ ⪯ ρ (composition)
 
 ### Sheaf Cohomology
 
@@ -86,7 +85,7 @@ where the **harmonic space** Hᵏ(F) = ker(Lₖ) is isomorphic to the sheaf coho
 
 ## Architecture
 
-```
+```text
 src/
 ├── lib.rs          — All types, algorithms, and example builders
 └── main.rs         — Demonstration program
@@ -94,7 +93,7 @@ src/
 
 The library is structured as a layered pipeline:
 
-```
+```text
 Cell Complex (topology)
      │
      ▼
@@ -134,7 +133,7 @@ All major types implement `Serialize`/`Deserialize` via serde + serde_json. Comp
 
 ### CellComplex
 
-```rust
+```rust,ignore
 // Construction
 let mut cx = CellComplex::new();
 cx.add_cell(id, dimension, vertices, face_ids);
@@ -150,22 +149,22 @@ cx.is_connected();              // connectivity of 1-skeleton
 
 ### CellularSheaf
 
-```rust
+```rust,ignore
 let mut sheaf = CellularSheaf::new(complex);
 sheaf.set_stalk(cell_id, dimension);
-sheaf.set_restriction(face_id, cell_id, matrix);  // F(σ⪯τ): F(τ) → F(σ)
+sheaf.set_restriction(face_id, cell_id, matrix);  // F(σ⪯τ): F(σ) → F(τ), rows = cell stalk
 
 // Queries
 sheaf.stalk_dimension(cell_id);
 sheaf.total_stalk_dimension(k);       // total dim of all k-cell stalks
 sheaf.verify_functoriality();         // checks identity + composition axioms
-sheaf.coboundary_matrix(k);           // sheaf coboundary δₖᶠ
+sheaf.coboundary_matrix(k)?;          // sheaf coboundary δₖᶠ
 ```
 
 ### SheafCohomology
 
-```rust
-let cohom = SheafCohomology::compute(&sheaf);
+```rust,ignore
+let cohom = SheafCohomology::compute(&sheaf)?;
 cohom.h0_dimension;              // dim H⁰(F)
 cohom.h1_dimension;              // dim H¹(F)
 cohom.betti;                     // cellular Betti numbers for comparison
@@ -178,7 +177,7 @@ cohom.sheaf_laplacian_1();       // SheafLaplacian for 1-cochains
 
 ### SheafLaplacian
 
-```rust
+```rust,ignore
 let lap = cohom.sheaf_laplacian_0();
 lap.eigenvalues();               // sorted eigenvalues (Jacobi algorithm)
 lap.spectral_gap();              // smallest nonzero eigenvalue
@@ -189,7 +188,7 @@ lap.energy(&v);                  // vᵀLv (Dirichlet energy)
 
 ### Pre-built Complexes
 
-```rust
+```rust,ignore
 let tri = triangle_complex();           // 2-simplex (3V, 3E, 1F)
 let tet = tetrahedron_complex();        // boundary of 3-simplex (4V, 6E, 4F)
 let circ = circle_complex(n);           // S¹ with n vertices
@@ -202,7 +201,7 @@ let ori = orientation_sheaf(&cx);       // sign-twisted restrictions
 
 Both `SparseMatrix` and `DenseMatrix` support:
 
-```rust
+```rust,ignore
 // Arithmetic
 m.multiply(&other);        // matrix multiplication
 m.multiply_vec(&v);        // matrix-vector product
@@ -243,9 +242,11 @@ println!("Euler: {}", tet.euler_characteristic()); // 2
 ### Constant Sheaf Cohomology
 
 ```rust
+use lau_sheaf_cohomology::*;
+
 let circ = circle_complex(5);
 let sheaf = constant_sheaf(&circ);
-let cohom = SheafCohomology::compute(&sheaf);
+let cohom = SheafCohomology::compute(&sheaf).unwrap();
 
 // Constant sheaf on S¹: H⁰ = ℝ (one global section), H¹ = ℝ (one "twist")
 println!("H⁰ = {}, H¹ = {}", cohom.h0_dimension, cohom.h1_dimension); // 1, 1
@@ -254,9 +255,11 @@ println!("H⁰ = {}, H¹ = {}", cohom.h0_dimension, cohom.h1_dimension); // 1, 1
 ### Spectral Analysis
 
 ```rust
+use lau_sheaf_cohomology::*;
+
 let tri = triangle_complex();
 let sheaf = constant_sheaf(&tri);
-let cohom = SheafCohomology::compute(&sheaf);
+let cohom = SheafCohomology::compute(&sheaf).unwrap();
 let lap = cohom.sheaf_laplacian_0();
 
 println!("Eigenvalues: {:?}", lap.eigenvalues());  // [0.0, λ₁, λ₂]
@@ -271,6 +274,8 @@ for v in &lap.harmonic_space() {
 ### Custom Sheaf with Projection Maps
 
 ```rust
+use lau_sheaf_cohomology::*;
+
 let tri = triangle_complex();
 let mut sheaf = CellularSheaf::new(tri.clone());
 
@@ -282,8 +287,8 @@ for cell in tri.cells_of_dimension(1) {
     sheaf.set_stalk(cell.id, 2);
 }
 
-// Restriction: edge → vertex projects onto first coordinate
-let proj = DenseMatrix::from_vec(1, 2, vec![1.0, 0.0]);
+// Restriction: vertex → edge puts the value in the first coordinate
+let proj = DenseMatrix::from_vec(2, 1, vec![1.0, 0.0]);
 for cell in &tri.cells {
     for &face_id in &cell.faces {
         if tri.cell(face_id).unwrap().dimension == 0 && cell.dimension == 1 {
@@ -292,13 +297,15 @@ for cell in &tri.cells {
     }
 }
 
-let cohom = SheafCohomology::compute(&sheaf);
+let cohom = SheafCohomology::compute(&sheaf).unwrap();
 println!("H⁰ = {}", cohom.h0_dimension);
 ```
 
 ### Higher-Dimensional Stalks
 
 ```rust
+use lau_sheaf_cohomology::*;
+
 // ℝ²-valued constant sheaf on triangle → H⁰ = 2, H¹ = 0
 let cx = triangle_complex();
 let mut sheaf = CellularSheaf::new(cx.clone());
@@ -310,7 +317,7 @@ for cell in &cx.cells {
         sheaf.set_restriction(face_id, cell.id, id2.clone());
     }
 }
-let cohom = SheafCohomology::compute(&sheaf);
+let cohom = SheafCohomology::compute(&sheaf).unwrap();
 assert_eq!(cohom.h0_dimension, 2);
 assert_eq!(cohom.h1_dimension, 0);
 ```
@@ -318,21 +325,27 @@ assert_eq!(cohom.h1_dimension, 0);
 ### Orientation Sheaf
 
 ```rust
+use lau_sheaf_cohomology::*;
+
 let circ = circle_complex(5);
 let sheaf = orientation_sheaf(&circ);
 println!("Functoriality: {}", sheaf.verify_functoriality()); // true
 
-let cohom = SheafCohomology::compute(&sheaf);
-// Orientation sheaf on orientable S¹: H⁰ = 0 (no compatible global section)
+let cohom = SheafCohomology::compute(&sheaf).unwrap();
+// Each edge forces x_a = -x_b, so an odd cycle has no non-zero section.
+// (This is a sign-twisted sheaf for graphs, not the topological orientation
+// sheaf, and `compute` refuses it on complexes with 2-cells.)
 println!("H⁰ = {}", cohom.h0_dimension); // 0
 ```
 
 ### Serialization
 
 ```rust
+use lau_sheaf_cohomology::*;
+
 let cx = triangle_complex();
 let sheaf = constant_sheaf(&cx);
-let cohom = SheafCohomology::compute(&sheaf);
+let cohom = SheafCohomology::compute(&sheaf).unwrap();
 
 // Serialize to JSON
 let json = serde_json::to_string(&cohom).unwrap();
@@ -342,45 +355,11 @@ assert_eq!(restored.h0_dimension, cohom.h0_dimension);
 
 ---
 
-## Theorems Verified
-
-All 73 tests serve as machine-checked proofs of the following theorems:
-
-### Topological Invariants
-
-1. **∂² = 0**: boundary of boundary is zero — `test_boundary_squared_zero`
-2. **Euler characteristic formula**: χ = Σ(-1)ᵏ|Cₖ| — `test_euler_characteristic_*`
-3. **Euler–Poincaré theorem**: χ = Σ(-1)ᵏβₖ — `test_euler_characteristic_equals_alternating_betti_sum`
-4. **Betti numbers**: βₖ = dim ker(∂ₖ) − rank(∂ₖ₊₁) — `test_betti_*`
-
-### Known Spaces
-
-5. **Triangle** (contractible): β₀=1, β₁=0, χ=1
-6. **Circle Sⁿ** (any n≥3 vertices): β₀=1, β₁=1, χ=0 — `test_constant_sheaf_different_circles`
-7. **Tetrahedron** (S²): β₀=1, β₁=0, β₂=1, χ=2
-
-### Sheaf Theory
-
-8. **Functoriality**: constant and orientation sheaves satisfy F(σ⪯σ)=id and composition law — `test_*_functoriality`
-9. **Sheaf cohomology = cellular cohomology** for constant sheaf — `test_sheaf_cohomology_specializes_*`
-10. **H⁰(F) = global sections**: dimension matches harmonic space — `test_h0_equals_global_sections`
-11. **Higher-dimensional stalks**: ℝⁿ-valued constant sheaf has H⁰ = n — `test_higher_dimensional_stalks`
-
-### Spectral / Hodge Theory
-
-12. **Laplacian is symmetric** — `test_laplacian_symmetry`, `test_laplacian_1_symmetry`
-13. **Laplacian is positive semidefinite** — `test_laplacian_positive_semidefinite`
-14. **Harmonic sections have zero energy** — `test_harmonic_section_energy_zero`
-15. **Spectral gap > 0 ⟹ unique global section** on connected complexes — `test_spectral_gap_implies_unique_global_section`
-16. **Eigenvalue count matches harmonic dimension** — `test_laplacian_eigenvalues_*`
-
----
-
 ## Installation & Usage
 
 ### Prerequisites
 
-- Rust 1.56+ (2021 edition)
+- a current stable Rust (2021 edition)
 
 ### Add to your project
 
@@ -395,7 +374,7 @@ Or clone and use locally:
 git clone https://github.com/SuperInstance/lau-sheaf-cohomology.git
 cd lau-sheaf-cohomology
 cargo run    # Run the demo
-cargo test   # Run all 73 tests
+cargo test   # Run the tests
 ```
 
 ### Dependencies
