@@ -737,16 +737,15 @@ impl CellularSheaf {
                     return false;
                 };
                 for &low in &middle.faces {
-                    let (Some(up), Some(down)) = (
-                        self.restriction_maps.get(&(mid, top.id)),
-                        self.restriction_maps.get(&(low, mid)),
-                    ) else {
+                    let (Some(up), Some(down)) =
+                        (self.map_or_zero(mid, top.id), self.map_or_zero(low, mid))
+                    else {
                         continue;
                     };
                     if up.cols != down.rows {
                         return false;
                     }
-                    let c = up.multiply(down);
+                    let c = up.multiply(&down);
                     let first = composite.entry(low).or_insert_with(|| {
                         self.restriction_maps
                             .get(&(low, top.id))
@@ -760,6 +759,15 @@ impl CellularSheaf {
             }
         }
         true
+    }
+
+    /// The stored map, or the zero map when one of the two stalks is zero.
+    fn map_or_zero(&self, face: usize, cell: usize) -> Option<DenseMatrix> {
+        let (from, to) = (self.stalk_dimension(face), self.stalk_dimension(cell));
+        if (from == 0 || to == 0) && from <= MAX_COCHAIN_DIM && to <= MAX_COCHAIN_DIM {
+            return Some(DenseMatrix::zeros(to, from));
+        }
+        self.restriction_maps.get(&(face, cell)).cloned()
     }
 
     /// The sheaf coboundary from k-cochains to (k+1)-cochains.

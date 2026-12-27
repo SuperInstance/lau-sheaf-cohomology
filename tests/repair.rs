@@ -137,3 +137,28 @@ fn missing_or_misshapen_input_is_an_error() {
     let outside = r#"{"rows":1,"cols":1,"entries":[[[5,0],1.0]]}"#;
     assert!(serde_json::from_str::<SparseMatrix>(outside).is_err());
 }
+
+#[test]
+fn a_zero_stalk_path_must_agree_with_the_other_paths() {
+    // Edge 3 carries nothing, so vertex 0 reaches the face as zero through it
+    // and as the identity through edge 5: not a sheaf.
+    let mut sheaf =
+        lau_sheaf_cohomology::CellularSheaf::new(lau_sheaf_cohomology::triangle_complex());
+    for id in 0..7 {
+        sheaf.set_stalk(id, usize::from(id != 3));
+    }
+    let complex = sheaf.complex.clone();
+    for cell in &complex.cells {
+        for &face in &cell.faces {
+            if face != 3 && cell.id != 3 {
+                sheaf.set_restriction(
+                    face,
+                    cell.id,
+                    lau_sheaf_cohomology::DenseMatrix::identity(1),
+                );
+            }
+        }
+    }
+    assert!(!sheaf.verify_functoriality());
+    assert!(lau_sheaf_cohomology::SheafCohomology::compute(&sheaf).is_err());
+}
