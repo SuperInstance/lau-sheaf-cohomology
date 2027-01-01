@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 #![allow(clippy::needless_range_loop)]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -30,9 +31,6 @@ impl fmt::Display for SheafError {
 }
 
 impl std::error::Error for SheafError {}
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
