@@ -27,7 +27,7 @@ fn test_circle_complex_properties() {
 fn test_constant_sheaf_on_circle() {
     let circ = circle_complex(5);
     let sheaf = constant_sheaf(&circ);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).unwrap();
     assert_eq!(cohom.h0_dimension, 1);
     assert_eq!(cohom.h1_dimension, 1);
 }
@@ -36,7 +36,7 @@ fn test_constant_sheaf_on_circle() {
 fn test_triangle_spectral_gap() {
     let tri = triangle_complex();
     let sheaf = constant_sheaf(&tri);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).unwrap();
     let gap = cohom.sheaf_laplacian_0().spectral_gap();
     assert!(gap > 0.0);
 }
@@ -54,7 +54,7 @@ fn test_zero_stalks() {
     cx.add_cell(0, 0, vec![0], vec![]);
     let mut sheaf = CellularSheaf::new(cx);
     sheaf.set_stalk(0, 0);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).unwrap();
     assert_eq!(cohom.h0_dimension, 0);
     assert_eq!(cohom.h1_dimension, 0);
 }
@@ -63,7 +63,7 @@ fn test_zero_stalks() {
 fn test_hodge_decomposition_invariants() {
     let tri = triangle_complex();
     let sheaf = constant_sheaf(&tri);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).unwrap();
 
     // H⁰ = ker(L₀) should be 1-dimensional for contractible triangle
     assert_eq!(cohom.h0_dimension, 1);

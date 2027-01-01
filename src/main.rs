@@ -17,7 +17,7 @@ fn main() {
     println!("Connected: {}", tri.is_connected());
 
     let sheaf = constant_sheaf(&tri);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).expect("a valid sheaf");
     println!("H⁰ = {}, H¹ = {}", cohom.h0_dimension, cohom.h1_dimension);
     let lap = cohom.sheaf_laplacian_0();
     println!("Eigenvalues: {:?}", lap.eigenvalues());
@@ -33,7 +33,7 @@ fn main() {
         circ.betti_numbers()
     );
     let sheaf = constant_sheaf(&circ);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).expect("a valid sheaf");
     println!("H⁰ = {}, H¹ = {}", cohom.h0_dimension, cohom.h1_dimension);
 
     // Tetrahedron
@@ -51,7 +51,7 @@ fn main() {
         tet.betti_numbers()
     );
     let sheaf = constant_sheaf(&tet);
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).expect("a valid sheaf");
     println!("H⁰ = {}, H¹ = {}", cohom.h0_dimension, cohom.h1_dimension);
     let lap = cohom.sheaf_laplacian_0();
     println!("Eigenvalues: {:?}", lap.eigenvalues());
@@ -61,6 +61,6 @@ fn main() {
     let circ = circle_complex(5);
     let sheaf = orientation_sheaf(&circ);
     println!("Functoriality: {}", sheaf.verify_functoriality());
-    let cohom = SheafCohomology::compute(&sheaf);
+    let cohom = SheafCohomology::compute(&sheaf).expect("a valid sheaf");
     println!("H⁰ = {}, H¹ = {}", cohom.h0_dimension, cohom.h1_dimension);
 }
